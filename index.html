@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Live RL Object Learning</title>
+<style>
+:root {
+  --bg: #0f0f1a; --card: #1a1a2e; --border: #2a2a4a;
+  --text: #e0e0e0; --muted: #777; --train: #ff6b6b; --eval: #4ecdc4;
+  --success: #51cf66; --error: #ff6b6b; --warn: #ffd43b;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; min-height: 100vh; }
+.container { max-width: 820px; margin: 0 auto; padding: 16px; }
+
+.header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+.header h1 { font-size: 1.15rem; font-weight: 600; letter-spacing: 0.5px; }
+.btn-group { display: flex; gap: 6px; flex-wrap: wrap; }
+.btn {
+  padding: 7px 16px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--card); color: var(--text); cursor: pointer;
+  font-size: 0.82rem; transition: all 0.15s; user-select: none;
+}
+.btn:hover { border-color: #555; background: #252545; }
+.btn.active-train { background: var(--train); color: #fff; border-color: var(--train); font-weight: 600; }
+.btn.active-eval { background: var(--eval); color: #0f0f1a; border-color: var(--eval); font-weight: 600; }
+.btn-sm { padding: 5px 12px; font-size: 0.78rem; }
+
+.video-wrap { position: relative; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: #000; margin-bottom: 14px; }
+.video-wrap img { display: block; width: 100%; height: auto; }
+
+/* Train-only panel: category selector */
+.train-panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px; display: none; }
+.train-panel.visible { display: block; border-color: rgba(255,107,107,0.3); }
+.train-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.train-row input {
+  flex: 1; min-width: 140px; padding: 7px 12px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--bg); color: var(--text); font-size: 0.85rem; outline: none;
+}
+.train-row input:focus { border-color: var(--train); }
+.btn-start { background: #2a4030; border-color: var(--success); color: var(--success); }
+.btn-start:hover { background: #1a3020; }
+.btn-stop { background: #3a2020; border-color: var(--error); color: var(--error); }
+.btn-stop:hover { background: #2a1010; }
+
+/* Feedback: always visible when prediction is ready */
+.feedback-panel { margin-bottom: 14px; }
+.feedback-row { display: flex; gap: 10px; }
+.btn-feedback {
+  flex: 1; padding: 14px 20px; border: 2px solid; border-radius: 8px;
+  font-size: 1rem; font-weight: 700; cursor: pointer; transition: all 0.12s;
+  text-align: center; user-select: none;
+}
+.btn-correct { background: rgba(81,207,102,0.12); border-color: var(--success); color: var(--success); }
+.btn-correct:hover:not(:disabled) { background: rgba(81,207,102,0.25); }
+.btn-correct:disabled { opacity: 0.25; cursor: not-allowed; }
+.btn-incorrect { background: rgba(255,107,107,0.12); border-color: var(--error); color: var(--error); }
+.btn-incorrect:hover:not(:disabled) { background: rgba(255,107,107,0.25); }
+.btn-incorrect:disabled { opacity: 0.25; cursor: not-allowed; }
+.flash-correct { animation: flashGreen 0.35s; }
+.flash-incorrect { animation: flashRed 0.35s; }
+@keyframes flashGreen { 0%,100%{box-shadow:none} 50%{box-shadow:0 0 30px rgba(81,207,102,0.5)} }
+@keyframes flashRed { 0%,100%{box-shadow:none} 50%{box-shadow:0 0 30px rgba(255,107,107,0.5)} }
+
+/* Hint line under feedback */
+.feedback-hint { font-size: 0.72rem; color: var(--muted); margin-top: 6px; text-align: center; min-height: 1em; }
+
+/* Status grid */
+.status-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+.stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+.stat-card h3 { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin-bottom: 6px; }
+.stat-card .value { font-size: 1.1rem; font-weight: 600; }
+.stat-card .sub { font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+.val-correct { color: var(--success); }
+.val-incorrect { color: var(--error); }
+
+/* Categories */
+.cat-panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+.cat-panel h3 { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin-bottom: 10px; }
+.cat-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.cat-tag {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 20px; font-size: 0.8rem;
+}
+.cat-tag .del { cursor: pointer; color: var(--muted); font-size: 0.9rem; line-height: 1; transition: color 0.15s; }
+.cat-tag .del:hover { color: var(--error); }
+.cat-tag.training { border-color: var(--train); background: rgba(255,107,107,0.1); }
+
+.shortcuts { font-size: 0.72rem; color: var(--muted); line-height: 1.8; }
+.shortcuts kbd {
+  display: inline-block; padding: 1px 6px; background: var(--card);
+  border: 1px solid var(--border); border-radius: 3px; font-family: monospace;
+  font-size: 0.7rem; color: var(--text);
+}
+
+/* Toast */
+.toast-area { position: fixed; top: 16px; right: 16px; z-index: 100; display: flex; flex-direction: column; gap: 6px; }
+.toast {
+  padding: 10px 18px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 8px; font-size: 0.82rem; color: var(--text);
+  animation: toastIn 0.25s ease, toastOut 0.3s ease 2.5s forwards;
+  box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+}
+@keyframes toastIn { from { opacity:0; transform: translateX(40px); } to { opacity:1; transform: translateX(0); } }
+@keyframes toastOut { from { opacity:1; } to { opacity:0; transform: translateY(-10px); } }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>Live RL Object Learning</h1>
+    <div class="btn-group">
+      <button class="btn" id="btnTrain" onclick="setMode('train')">Train</button>
+      <button class="btn" id="btnEval" onclick="setMode('eval')">Eval</button>
+      <span style="width:1px;background:var(--border);margin:0 4px"></span>
+      <button class="btn btn-sm" id="btnPause" onclick="pauseStream()">Pause</button>
+      <button class="btn btn-sm" id="btnResume" onclick="resumeStream()">Resume</button>
+      <span style="width:1px;background:var(--border);margin:0 4px"></span>
+      <button class="btn btn-sm" onclick="saveModel()">Save</button>
+    </div>
+  </div>
+
+  <div class="video-wrap">
+    <img id="video" src="/video_feed" alt="Video Feed">
+  </div>
+
+  <!-- Train-only: category selector -->
+  <div class="train-panel" id="trainPanel">
+    <div class="train-row">
+      <input type="text" id="catInput" placeholder="Category name (e.g. cup, phone...)" autocomplete="off">
+      <button class="btn btn-sm btn-start" onclick="startTraining()">Start Showing</button>
+      <button class="btn btn-sm btn-stop" onclick="stopTraining()">Stop</button>
+    </div>
+  </div>
+
+  <!-- Always visible: feedback buttons -->
+  <div class="feedback-panel">
+    <div class="feedback-row">
+      <button class="btn-feedback btn-correct" id="btnCorrect" disabled onclick="giveFeedback(true)">
+        Correct <kbd style="font-size:0.7em;padding:1px 5px;background:rgba(0,0,0,0.3);border:1px solid rgba(255,255,255,0.2);border-radius:3px;margin-left:6px">C</kbd>
+      </button>
+      <button class="btn-feedback btn-incorrect" id="btnIncorrect" disabled onclick="giveFeedback(false)">
+        Incorrect <kbd style="font-size:0.7em;padding:1px 5px;background:rgba(0,0,0,0.3);border:1px solid rgba(255,255,255,0.2);border-radius:3px;margin-left:6px">X</kbd>
+      </button>
+    </div>
+    <div class="feedback-hint" id="feedbackHint"></div>
+  </div>
+
+  <div class="status-grid">
+    <div class="stat-card">
+      <h3>Prediction</h3>
+      <div class="value" id="sPred">--</div>
+      <div class="sub" id="sConf"></div>
+    </div>
+    <div class="stat-card">
+      <h3>Feedback Status</h3>
+      <div class="value" id="sStatus">--</div>
+      <div class="sub" id="sTraining">Waiting for prediction...</div>
+    </div>
+    <div class="stat-card">
+      <h3>Loss</h3>
+      <div class="value" id="sLoss">--</div>
+      <div class="sub" id="sReplayLoss"></div>
+    </div>
+    <div class="stat-card">
+      <h3>Counters</h3>
+      <div class="value"><span class="val-correct" id="sCorrect">0</span> / <span class="val-incorrect" id="sIncorrect">0</span></div>
+      <div class="sub" id="sFrame">Frame: 0 | c:0 w:0</div>
+    </div>
+  </div>
+
+  <div class="cat-panel">
+    <h3>Categories <span id="sCatCount">(0)</span> &middot; Buffer: <span id="sBufTotal">0</span></h3>
+    <div class="cat-list" id="catList"><span style="color:var(--muted);font-size:0.82rem">None yet</span></div>
+  </div>
+
+  <div class="shortcuts">
+    <kbd>1</kbd> Train &nbsp; <kbd>2</kbd> Eval &nbsp; <kbd>Space</kbd> Pause/Resume &nbsp;
+    <kbd>C</kbd> Correct &nbsp; <kbd>X</kbd> Incorrect &nbsp; <kbd>S</kbd> Save &nbsp;
+    <kbd>Enter</kbd> Start Training
+  </div>
+</div>
+
+<div class="toast-area" id="toasts"></div>
+
+<script>
+let lastToast = '';
+
+function api(url, body) {
+  return fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) })
+    .then(r => r.json());
+}
+
+function setMode(mode) {
+  api('/api/mode', {mode});
+}
+
+function startTraining() {
+  const input = document.getElementById('catInput');
+  const name = input.value.trim();
+  if (!name) { input.focus(); return; }
+  api('/api/category/start', {category_name: name}).then(r => {
+    if (r.error) { toast(r.error, 'error'); return; }
+    input.value = '';
+    if (r.is_new) toast('Category "' + r.category + '" added!', 'success');
+  });
+}
+
+function stopTraining() {
+  api('/api/category/stop', {});
+}
+
+function giveFeedback(correct) {
+  api('/api/feedback', {correct}).then(r => {
+    if (r.error) { toast(r.error, 'error'); return; }
+    const el = correct ? document.getElementById('btnCorrect') : document.getElementById('btnIncorrect');
+    el.classList.remove('flash-correct', 'flash-incorrect');
+    void el.offsetWidth;
+    el.classList.add(correct ? 'flash-correct' : 'flash-incorrect');
+  });
+}
+
+function pauseStream() { api('/api/stream/pause', {}); }
+function resumeStream() { api('/api/stream/resume', {}); }
+function saveModel() { api('/api/save', {}).then(() => toast('Model saved!', 'success')); }
+
+function deleteCategory(name) {
+  if (!confirm('Delete category "' + name + '"? This clears its replay buffer.')) return;
+  api('/api/category/delete', {category_name: name}).then(r => {
+    if (r.error) toast(r.error, 'error');
+  });
+}
+
+function toast(msg, type) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  if (type === 'error') el.style.borderColor = 'var(--error)';
+  else if (type === 'success') el.style.borderColor = 'var(--success)';
+  el.textContent = msg;
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(() => el.remove(), 3000);
+}
+
+function poll() {
+  fetch('/api/status').then(r => r.json()).then(s => {
+    // Mode buttons
+    document.getElementById('btnTrain').className = 'btn' + (s.mode === 'train' ? ' active-train' : '');
+    document.getElementById('btnEval').className = 'btn' + (s.mode === 'eval' ? ' active-eval' : '');
+
+    // Pause/Resume
+    document.getElementById('btnPause').style.opacity = s.stream_paused ? '0.4' : '1';
+    document.getElementById('btnResume').style.opacity = s.stream_paused ? '1' : '0.4';
+
+    // Train panel visibility
+    const tp = document.getElementById('trainPanel');
+    tp.className = 'train-panel' + (s.mode === 'train' ? ' visible' : '');
+
+    // Feedback buttons: enabled whenever prediction is ready (both modes)
+    const canFeedback = s.prediction_ready;
+    document.getElementById('btnCorrect').disabled = !canFeedback;
+    document.getElementById('btnIncorrect').disabled = !canFeedback;
+
+    // Hint under feedback
+    const hint = document.getElementById('feedbackHint');
+    if (s.mode === 'eval' && canFeedback) {
+      hint.textContent = 'Eval mode: weights will update on feedback';
+    } else if (s.mode === 'eval') {
+      hint.textContent = 'Eval mode: C/X to correct the model as you go';
+    } else if (s.mode === 'train' && s.current_training_category && canFeedback) {
+      hint.textContent = 'Is "' + s.last_prediction + '" correct for "' + s.current_training_category + '"?';
+    } else if (s.mode === 'train' && s.current_training_category) {
+      hint.textContent = 'Waiting for prediction...';
+    } else {
+      hint.textContent = '';
+    }
+
+    // Status cards
+    document.getElementById('sPred').textContent = s.last_prediction || '--';
+    document.getElementById('sConf').textContent = s.last_prediction ? s.last_confidence + '%' : '';
+    const statusEl = document.getElementById('sStatus');
+    statusEl.textContent = s.last_status || '--';
+    statusEl.className = 'value' +
+      (s.last_status === 'CORRECT' ? ' val-correct' : '') +
+      (s.last_status === 'WRONG' ? ' val-incorrect' : '');
+
+    if (s.current_training_category) {
+      document.getElementById('sTraining').textContent = 'Training: ' + s.current_training_category;
+      document.getElementById('sTraining').style.color = 'var(--train)';
+    } else {
+      document.getElementById('sTraining').textContent = s.mode === 'train' ? 'Select a category to show' : 'Free prediction — use C/X to correct';
+      document.getElementById('sTraining').style.color = 'var(--muted)';
+    }
+
+    document.getElementById('sLoss').textContent = s.last_online_loss != null ? s.last_online_loss : '--';
+    document.getElementById('sReplayLoss').textContent = s.last_replay_loss != null ? 'Replay: ' + s.last_replay_loss : '';
+    document.getElementById('sCorrect').textContent = s.total_correct;
+    document.getElementById('sIncorrect').textContent = s.total_incorrect;
+    document.getElementById('sFrame').textContent = 'Frame: ' + s.frame_count + ' | c:' + s.c + ' w:' + s.w;
+
+    // Categories
+    document.getElementById('sCatCount').textContent = '(' + s.num_categories + '/15)';
+    document.getElementById('sBufTotal').textContent = s.buffer_total;
+    const cl = document.getElementById('catList');
+    if (s.categories.length === 0) {
+      cl.innerHTML = '<span style="color:var(--muted);font-size:0.82rem">None yet</span>';
+    } else {
+      cl.innerHTML = s.categories.map((c, i) => {
+        const isTraining = c === s.current_training_category;
+        const bufCount = s.buffer_counts[String(i)] || 0;
+        const bufStr = bufCount > 0 ? ' (' + bufCount + ')' : '';
+        return '<span class="cat-tag' + (isTraining ? ' training' : '') + '">' +
+          c + bufStr +
+          ' <span class="del" onclick="deleteCategory(\'' + c.replace(/'/g, "\\'") + '\')">&times;</span></span>';
+      }).join('');
+    }
+
+    // Server toast
+    if (s.toast && s.toast !== lastToast) {
+      lastToast = s.toast;
+      toast(s.toast);
+    }
+  });
+}
+
+// Keyboard shortcuts
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') {
+    if (e.key === 'Enter') { e.preventDefault(); startTraining(); }
+    return;
+  }
+  switch(e.key) {
+    case '1': setMode('train'); break;
+    case '2': setMode('eval'); break;
+    case ' ':
+      e.preventDefault();
+      fetch('/api/status').then(r=>r.json()).then(s => {
+        s.stream_paused ? resumeStream() : pauseStream();
+      });
+      break;
+    case 'c': case 'C': giveFeedback(true); break;
+    case 'x': case 'X': giveFeedback(false); break;
+    case 's': case 'S': saveModel(); break;
+  }
+});
+
+setInterval(poll, 100);
+poll();
+</script>
+</body>
+</html>
