@@ -1,7 +1,7 @@
 import os
 import cv2
 import torch
-from model import get_device, FeatureExtractor, LiveVideoRLModel, CHECKPOINT_PATH
+from model import get_device, FeatureExtractor, LiveVideoRLModel, CHECKPOINT_PATH, CONFIDENCE_THRESHOLD, DEFAULT_SLOT
 
 
 def run_testing():
@@ -41,6 +41,9 @@ def run_testing():
                 probs = model(features, active_mask, prev_cat_val)
                 top_idx = torch.argmax(probs).item()
                 top_prob = probs[top_idx].item()
+                if top_prob < CONFIDENCE_THRESHOLD:  # nothing known -> default category
+                    top_idx = DEFAULT_SLOT
+                    top_prob = probs[top_idx].item()
 
             prev_cat_val = torch.tensor([top_idx / max_cats], device=device)
             print(f"\rPrediction: {category_list[top_idx]:<15} | Confidence: {top_prob*100:>5.1f}%", end="", flush=True)
