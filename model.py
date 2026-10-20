@@ -19,6 +19,7 @@ DEFAULT_SLOT = 0               # reserved 'nothing known' category, never traine
 DEFAULT_NAME = "Unknown"
 CONFIDENCE_THRESHOLD = 0.6     # top-1 prob below this -> predict DEFAULT_SLOT
 FORMAT_VERSION = 2             # v1 = no reserved slot (old checkpoints)
+DUPLICATE_SIM_THRESHOLD = 0.97 # cosine similarity above which a frame repeats the last labelled one
 
 
 def get_device():
@@ -236,6 +237,15 @@ class LiveLearningAgent:
         # Sparse reward: positive reward only at every `reward_streak` consecutive correct
         # answers (5, 10, 15, ...). Every wrong answer gets a penalty and resets the streak.
         self.reward_streak = reward_streak
+        # Features of the last frame that received feedback, used to skip repeated frames
+        self.last_feature = None
+
+    def is_duplicate(self, features):
+        # Feedback on a frame nearly identical to the last labelled one adds no new information
+        if self.last_feature is None:
+            return False
+        sim = F.cosine_similarity(features.flatten(), self.last_feature.flatten(), dim=0)
+        return sim.item() > DUPLICATE_SIM_THRESHOLD
 
     def add_new_category(self, category_name):
         # New user categories start at slot 1; slot 0 is reserved for the default.

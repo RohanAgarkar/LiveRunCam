@@ -247,6 +247,10 @@ def give_feedback():
         if state.latest_log_prob is None:
             return jsonify({'error': 'Missing log_prob'}), 400
 
+        if agent.is_duplicate(state.latest_features):
+            return jsonify({'error': 'Same scene as last label, feedback skipped'}), 409
+
+        agent.last_feature = state.latest_features.detach()
         num_cats = sum(x is not None for x in agent.category_list)
         top1_idx = state.latest_top1_idx
 
