@@ -1,7 +1,7 @@
 import os
 import cv2
 import torch
-from model import get_device, FeatureExtractor, LiveVideoRLModel, CHECKPOINT_PATH
+from live_run_cam.model import get_device, FeatureExtractor, LiveVideoRLModel, CHECKPOINT_PATH
 
 
 def run_testing():

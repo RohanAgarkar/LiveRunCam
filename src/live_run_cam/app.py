@@ -1,7 +1,9 @@
 import cv2
 import time
+from pathlib import Path
+
 from flask import Flask, Response, jsonify, request
-from model import (
+from .model import (
     get_device, FeatureExtractor, LiveLearningAgent, Camera, AppState,
     CHECKPOINT_PATH, MAX_CATEGORIES
 )
@@ -330,7 +332,8 @@ def delete_category():
 
 @app.route('/')
 def index():
-    with open('index.html', 'r', encoding='utf-8') as f:
+    template = Path(__file__).parent / 'templates' / 'index.html'
+    with open(template, 'r', encoding='utf-8') as f:
         return Response(f.read(), mimetype='text/html')
 
 
