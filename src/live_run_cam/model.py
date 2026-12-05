@@ -14,7 +14,12 @@ import threading
 
 CHECKPOINT_PATH = "rl_checkpoint.pth"
 LOSS_LOG_PATH = "loss_log.csv"
-MAX_CATEGORIES = 15
+MAX_CATEGORIES = 15            # total output slots, including the reserved default slot
+DEFAULT_SLOT = 0               # reserved 'nothing known' category, never trained/deleted
+DEFAULT_NAME = "Unknown"
+CONFIDENCE_THRESHOLD = 0.6     # top-1 prob below this -> predict DEFAULT_SLOT
+FORMAT_VERSION = 2             # v1 = no reserved slot (old checkpoints)
+DUPLICATE_SIM_THRESHOLD = 0.97 # cosine similarity above which a frame repeats the last labelled one
 
 
 def get_device():
@@ -73,67 +78,178 @@ class LiveVideoRLModel(nn.Module):
         return masked_logits
 
 
-class ReplayBuffer:
-    def __init__(self, max_categories, capacity_per_category=200):
-        self.max_categories = max_categories
-        self.capacity_per_category = capacity_per_category
-        self.buffers = [deque(maxlen=capacity_per_category) for _ in range(max_categories)]
+class SumTree:
+    """Binary tree where each internal node stores the sum of its children.
+    Leaves hold per-transition priorities, giving O(log n) sampling and updates."""
 
-    def add(self, features, target_idx, prev_cat_val, priority=1.0):
-        self.buffers[target_idx].append({
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.tree = [0.0] * (2 * capacity - 1)
+        self.data = [None] * capacity
+        self.write = 0
+        self.n_entries = 0
+
+    def total(self):
+        return self.tree[0]
+
+    def _set_leaf(self, leaf_pos, priority):
+        tree_idx = leaf_pos + self.capacity - 1
+        change = priority - self.tree[tree_idx]
+        self.tree[tree_idx] = priority
+        while tree_idx != 0:
+            tree_idx = (tree_idx - 1) // 2
+            self.tree[tree_idx] += change
+
+    def add(self, priority, data):
+        pos = self.write
+        self.data[pos] = data
+        self._set_leaf(pos, priority)
+        self.write = (self.write + 1) % self.capacity
+        self.n_entries = min(self.n_entries + 1, self.capacity)
+        return pos
+
+    def update(self, leaf_pos, priority):
+        self._set_leaf(leaf_pos, priority)
+
+    def get(self, s):
+        """Return (leaf_pos, priority, data) for the leaf whose cumulative range contains s."""
+        idx = 0
+        while True:
+            left = 2 * idx + 1
+            if left >= len(self.tree):
+                break
+            if s <= self.tree[left]:
+                idx = left
+            else:
+                s -= self.tree[left]
+                idx = left + 1
+        leaf_pos = idx - (self.capacity - 1)
+        return leaf_pos, self.tree[idx], self.data[leaf_pos]
+
+
+class PrioritizedReplayBuffer:
+    """Prioritized Experience Replay (Schaul et al., 2016).
+
+    - Priority p_i = (|TD error| + eps)^alpha, where the per-sample cross-entropy
+      loss is used as the error signal (the replay objective is supervised).
+    - Sampling probability P(i) = p_i / sum_k p_k (stratified over the batch).
+    - Importance-sampling weights w_i = (N * P(i))^-beta / max_j w_j correct the bias
+      introduced by non-uniform sampling; beta is annealed from beta_start to 1.
+    - New transitions enter at the current max priority so they are sampled soon.
+    """
+
+    def __init__(self, capacity=3000, alpha=0.6, beta_start=0.4, beta_steps=2000, eps=1e-5):
+        self.capacity = capacity
+        self.alpha = alpha
+        self.beta_start = beta_start
+        self.beta_steps = beta_steps
+        self.eps = eps
+        self.tree = SumTree(capacity)
+        self.max_priority = 1.0
+        self.sample_count = 0
+
+    @property
+    def beta(self):
+        frac = min(1.0, self.sample_count / self.beta_steps)
+        return self.beta_start + frac * (1.0 - self.beta_start)
+
+    def add(self, features, target_idx, prev_cat_val):
+        data = {
             'features': features.detach().cpu(),
             'target_idx': target_idx,
             'prev_cat_val': float(prev_cat_val),
-            'priority': float(priority),
-        })
+        }
+        self.tree.add(self.max_priority ** self.alpha, data)
 
-    def sample_balanced(self, batch_size, active_indices, use_priority=True):
-        available = [i for i in active_indices if len(self.buffers[i]) > 0]
-        if not available:
-            return []
-        per_cat = max(1, batch_size // len(available))
-        samples = []
-        for idx in available:
-            buf = list(self.buffers[idx])
-            k = min(per_cat, len(buf))
-            if use_priority and len(buf) > k:
-                weights = [max(item['priority'], 1e-3) for item in buf]
-                chosen = random.choices(buf, weights=weights, k=k)
-            else:
-                chosen = random.sample(buf, k)
-            samples.extend(chosen)
-        random.shuffle(samples)
-        return samples[:batch_size]
+    def sample(self, batch_size):
+        """Returns (samples, leaf_positions, is_weights). Empty lists if nothing is sampleable."""
+        total = self.tree.total()
+        if self.tree.n_entries == 0 or total <= 0:
+            return [], [], []
+
+        self.sample_count += 1
+        segment = total / batch_size
+        samples, positions, probs = [], [], []
+        for i in range(batch_size):
+            s = random.uniform(i * segment, (i + 1) * segment)
+            pos, p, data = self.tree.get(s)
+            if data is None or p <= 0:  # guard against float edge cases / removed categories
+                continue
+            samples.append(data)
+            positions.append(pos)
+            probs.append(p / total)
+
+        if not samples:
+            return [], [], []
+
+        n = self.tree.n_entries
+        weights = [(n * P) ** (-self.beta) for P in probs]
+        max_w = max(weights)
+        weights = [w / max_w for w in weights]  # normalize so the largest weight is 1
+        return samples, positions, weights
+
+    def update_priorities(self, positions, losses):
+        for pos, loss in zip(positions, losses):
+            p = abs(loss) + self.eps
+            self.max_priority = max(self.max_priority, p)
+            self.tree.update(pos, p ** self.alpha)
+
+    def remove_category(self, idx):
+        """Zero the priority of every transition belonging to a deleted category."""
+        for pos in range(self.tree.n_entries):
+            d = self.tree.data[pos]
+            if d is not None and d['target_idx'] == idx:
+                self.tree.update(pos, 0.0)
 
     def __len__(self):
-        return sum(len(b) for b in self.buffers)
+        return self.tree.n_entries
 
     def counts(self):
-        return {i: len(b) for i, b in enumerate(self.buffers) if len(b) > 0}
+        out = {}
+        for pos in range(self.tree.n_entries):
+            d = self.tree.data[pos]
+            if d is not None and self.tree.tree[pos + self.tree.capacity - 1] > 0:
+                out[d['target_idx']] = out.get(d['target_idx'], 0) + 1
+        return out
 
 
 class LiveLearningAgent:
     def __init__(self, device, max_categories=MAX_CATEGORIES, delta=0.01, beta=0.02,
-                 lambda_=0.5, eta=0.01, lr=1e-4, replay_capacity_per_cat=200,
-                 replay_batch_size=32, replay_every=5):
+                 lambda_=0.5, eta=0.01, lr=1e-4, replay_capacity=3000,
+                 replay_batch_size=32, replay_every=5, reward_streak=5):
         self.device = device
         self.model = LiveVideoRLModel(max_categories=max_categories).to(self.device)
         self.optimizer = optim.Adam(self.model.parameters(), lr=lr)
         self.delta, self.beta, self.lambda_, self.eta = delta, beta, lambda_, eta
         self.max_categories = max_categories
         self.category_list = [None] * max_categories
+        self.category_list[DEFAULT_SLOT] = DEFAULT_NAME
         self.active_mask = torch.zeros(max_categories, dtype=torch.bool).to(self.device)
+        self.active_mask[DEFAULT_SLOT] = True
         self.c, self.w = 0, 0
         self.loss_history = []
         self.replay_loss_history = []
         self.entropy_history = []
         self.prev_correct_category = 0.0
-        self.replay_buffer = ReplayBuffer(max_categories, capacity_per_category=replay_capacity_per_cat)
+        self.replay_buffer = PrioritizedReplayBuffer(capacity=replay_capacity)
         self.replay_batch_size = replay_batch_size
         self.replay_every = replay_every
+        # Sparse reward: positive reward only at every `reward_streak` consecutive correct
+        # answers (5, 10, 15, ...). Every wrong answer gets a penalty and resets the streak.
+        self.reward_streak = reward_streak
+        # Features of the last frame that received feedback, used to skip repeated frames
+        self.last_feature = None
+
+    def is_duplicate(self, features):
+        # Feedback on a frame nearly identical to the last labelled one adds no new information
+        if self.last_feature is None:
+            return False
+        sim = F.cosine_similarity(features.flatten(), self.last_feature.flatten(), dim=0)
+        return sim.item() > DUPLICATE_SIM_THRESHOLD
 
     def add_new_category(self, category_name):
-        for i in range(self.max_categories):
+        # New user categories start at slot 1; slot 0 is reserved for the default.
+        for i in range(DEFAULT_SLOT + 1, self.max_categories):
             if self.category_list[i] is None:
                 self.category_list[i] = category_name
                 self.active_mask[i] = True
@@ -149,9 +265,11 @@ class LiveLearningAgent:
             return None, None, None, None
         probs = self.model(frame_features, mask, prev_cat_tensor)
         dist = Categorical(probs)
-        top1_idx = torch.argmax(probs)
-        entropy = dist.entropy()
-        return top1_idx.item(), dist.log_prob(top1_idx), probs.squeeze(0)[top1_idx.item()], entropy
+        top1_idx = torch.argmax(probs).item()
+        # Fallback: if nothing known is confident enough, predict the default category.
+        action = DEFAULT_SLOT if probs[top1_idx] < CONFIDENCE_THRESHOLD else top1_idx
+        # Log-prob / prob of the action actually taken, so the policy update matches it.
+        return action, dist.log_prob(torch.tensor(action, device=self.device)), probs[action], dist.entropy()
 
     def _calc_loss(self, log_prob, prob, c, w, rb, is_reward, entropy=None):
         rate = self.delta if is_reward else self.beta
@@ -159,7 +277,7 @@ class LiveLearningAgent:
         scaling = 2.0 * (1.0 - torch.exp(
             -torch.tensor(float(rate * successive_val * rb), device=self.device)
         ))
-        weight = scaling + (self.lambda_ * (1.0 - torch.tensor(float(prob), device=self.device)))
+        weight = scaling + (self.lambda_ * (1.0 - torch.tensor(float(prob.detach()), device=self.device)))
         loss = -(weight * log_prob) if is_reward else (weight * log_prob)
 
         # Entropy regularization (paper eq. 6): L(θ) = -Wt*log πθ - η*H(πθ)
@@ -173,31 +291,37 @@ class LiveLearningAgent:
         self.optimizer.step()
         return loss.item()
 
-    def apply_reward(self, log_prob, prob, num_cats, entropy=None):
-        self.c += 1
-        self.w = 0
-        v = self._calc_loss(log_prob, prob, self.c, self.w, float(num_cats), True, entropy=entropy)
+    def apply_feedback(self, correct, log_prob, prob, num_cats, entropy=None):
+        """Sparse-reward policy update.
+
+        correct=True : streak += 1. Reward only when streak % reward_streak == 0;
+                       otherwise no policy update (zero reward).
+        correct=False: penalty on every wrong answer; streak resets to 0.
+
+        Returns (loss or None if no update happened, rewarded: bool).
+        """
+        if correct:
+            self.c += 1
+            self.w = 0
+            if self.c % self.reward_streak != 0:
+                return None, False
+            v = self._calc_loss(log_prob, prob, self.c, self.w, float(num_cats), True, entropy=entropy)
+        else:
+            self.w += 1
+            self.c = 0
+            v = self._calc_loss(log_prob, prob, self.c, self.w, float(num_cats), False, entropy=entropy)
+
         self.loss_history.append(v)
         if entropy is not None:
             self.entropy_history.append(entropy.item())
-        return v
+        return v, correct
 
-    def apply_penalty(self, log_prob, prob, num_cats, entropy=None):
-        self.w += 1
-        self.c = 0
-        v = self._calc_loss(log_prob, prob, self.c, self.w, float(num_cats), False, entropy=entropy)
-        self.loss_history.append(v)
-        if entropy is not None:
-            self.entropy_history.append(entropy.item())
-        return v
-
-    def store_experience(self, features, target_idx, was_correct):
-        priority = 2.0 if not was_correct else 0.5
-        self.replay_buffer.add(features, target_idx, self.prev_correct_category, priority=priority)
+    def store_experience(self, features, target_idx):
+        # New transitions enter at max priority (PER), so they get replayed soon.
+        self.replay_buffer.add(features, target_idx, self.prev_correct_category)
 
     def replay_step(self):
-        active_indices = [i for i in range(self.max_categories) if self.active_mask[i]]
-        batch = self.replay_buffer.sample_balanced(self.replay_batch_size, active_indices)
+        batch, positions, is_weights = self.replay_buffer.sample(self.replay_batch_size)
         if len(batch) < 2:
             return None
         feats = torch.stack([b['features'] for b in batch]).to(self.device)
@@ -206,17 +330,24 @@ class LiveLearningAgent:
             [[b['prev_cat_val'] / self.max_categories] for b in batch],
             dtype=torch.float32, device=self.device
         )
+        w = torch.tensor(is_weights, dtype=torch.float32, device=self.device)
+
         logits = self.model.forward_batch(feats, self.active_mask.to(self.device), prev_cats)
-        loss = F.cross_entropy(logits, targets)
+        per_sample = F.cross_entropy(logits, targets, reduction='none')
+        loss = (w * per_sample).mean()  # importance-sampling corrected loss
         self.optimizer.zero_grad()
         loss.backward()
         self.optimizer.step()
+
+        # Refresh priorities with the post-update per-sample errors.
+        self.replay_buffer.update_priorities(positions, per_sample.detach().cpu().tolist())
         v = loss.item()
         self.replay_loss_history.append(v)
         return v
 
     def save_model(self):
         torch.save({
+            'format_version': FORMAT_VERSION,
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'category_list': self.category_list,
@@ -233,13 +364,44 @@ class LiveLearningAgent:
                 row.append(self.replay_loss_history[i] if i < len(self.replay_loss_history) else '')
                 writer.writerow(row)
 
+    def _migrate_v1(self, ckpt):
+        """Shift a v1 checkpoint (categories started at slot 0) down one slot so the
+        reserved DEFAULT_SLOT is free. Classifier rows move with their categories;
+        the new default row is freshly initialized and the optimizer state is reset."""
+        sd = dict(ckpt['model_state_dict'])
+        W, b = sd['classifier_head.weight'], sd['classifier_head.bias']
+        fresh = nn.Linear(W.shape[1], W.shape[0])
+        new_W, new_b = fresh.weight.detach().clone(), fresh.bias.detach().clone()
+        new_W[1:] = W[:-1]
+        new_b[1:] = b[:-1]
+        sd['classifier_head.weight'], sd['classifier_head.bias'] = new_W, new_b
+
+        old_cats = ckpt['category_list']
+        if old_cats[-1] is not None:
+            print(f"Warning: last category '{old_cats[-1]}' dropped during checkpoint migration")
+        old_mask = ckpt['active_mask'].cpu()
+        mask = torch.zeros_like(old_mask)
+        mask[DEFAULT_SLOT] = True
+        mask[1:] = old_mask[:-1]
+        ckpt['model_state_dict'] = sd
+        ckpt['category_list'] = [DEFAULT_NAME] + old_cats[:-1]
+        ckpt['active_mask'] = mask
+        ckpt['optimizer_state_dict'] = None
+        if ckpt.get('prev_correct_category', 0.0) > 0:
+            ckpt['prev_correct_category'] = ckpt['prev_correct_category'] + 1
+        print("Migrated v1 checkpoint: categories shifted to slots 1+, default slot added.")
+        return ckpt
+
     def load_model(self):
         if not os.path.exists(CHECKPOINT_PATH):
             return False
         try:
             ckpt = torch.load(CHECKPOINT_PATH, map_location=self.device, weights_only=False)
+            if ckpt.get('format_version', 1) < FORMAT_VERSION:
+                ckpt = self._migrate_v1(ckpt)
             self.model.load_state_dict(ckpt['model_state_dict'])
-            self.optimizer.load_state_dict(ckpt['optimizer_state_dict'])
+            if ckpt.get('optimizer_state_dict') is not None:
+                self.optimizer.load_state_dict(ckpt['optimizer_state_dict'])
             self.category_list = ckpt['category_list']
             self.active_mask = ckpt['active_mask'].to(self.device)
             self.c = ckpt['c']

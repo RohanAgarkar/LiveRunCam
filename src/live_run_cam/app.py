@@ -5,7 +5,7 @@ from pathlib import Path
 from flask import Flask, Response, jsonify, request
 from .model import (
     get_device, FeatureExtractor, LiveLearningAgent, Camera, AppState,
-    CHECKPOINT_PATH, MAX_CATEGORIES
+    CHECKPOINT_PATH, MAX_CATEGORIES, DEFAULT_SLOT, DEFAULT_NAME
 )
 
 # ──────────────────────── Globals ────────────────────────
@@ -17,7 +17,7 @@ state = AppState()
 
 loaded = agent.load_model()
 if loaded:
-    cats = [c for c in agent.category_list if c is not None]
+    cats = [c for c in agent.category_list[DEFAULT_SLOT + 1:] if c is not None]
     print(f"Loaded checkpoint. Categories: {cats}")
 else:
     print("No checkpoint found. Starting fresh.")
@@ -79,8 +79,8 @@ def draw_overlays(frame):
             s_col = (0, 255, 0) if state.last_status == "CORRECT" else (0, 80, 255)
             _text_bg(frame, state.last_status, (10, y_off + 22), font, 0.6, s_col, 2)
 
-    num_cats = sum(x is not None for x in agent.category_list)
-    stats = f"Cats: {num_cats}/{MAX_CATEGORIES}  |  Frame: {state.frame_count}  |  c:{agent.c}  w:{agent.w}"
+    num_cats = sum(x is not None for x in agent.category_list[DEFAULT_SLOT + 1:])
+    stats = f"Cats: {num_cats}/{MAX_CATEGORIES - 1}  |  Frame: {state.frame_count}  |  c:{agent.c}  w:{agent.w}"
     cv2.rectangle(frame, (0, h - 28), (w, h), (30, 30, 30), -1)
     cv2.putText(frame, stats, (10, h - 8), font, 0.45, (160, 160, 160), 1, cv2.LINE_AA)
     if state.last_online_loss is not None:
@@ -156,7 +156,7 @@ def video_feed():
 @app.route('/api/status')
 def get_status():
     with state.lock:
-        cats = [c for c in agent.category_list if c is not None]
+        cats = [c for c in agent.category_list[DEFAULT_SLOT + 1:] if c is not None]
         buf_counts = agent.replay_buffer.counts()
         toast = state.toast_message if (time.time() - state.toast_time) < 3.0 else ""
         return jsonify({
@@ -208,11 +208,13 @@ def start_training_category():
     with state.lock:
         if state.mode != "train":
             return jsonify({'error': 'Must be in train mode'}), 400
+        if name.lower() == DEFAULT_NAME.lower():
+            return jsonify({'error': f'"{DEFAULT_NAME}" is reserved'}), 400
         is_new = name not in agent.category_list
         if is_new:
             idx = agent.add_new_category(name)
             if idx is None:
-                return jsonify({'error': f'Max categories ({MAX_CATEGORIES}) reached'}), 400
+                return jsonify({'error': f'Max categories ({MAX_CATEGORIES - 1}) reached'}), 400
             state.current_training_idx = idx
             state.toast_message = f"New category '{name}' added (slot {idx})"
         else:
@@ -247,27 +249,40 @@ def give_feedback():
         if state.latest_log_prob is None:
             return jsonify({'error': 'Missing log_prob'}), 400
 
+        if agent.is_duplicate(state.latest_features):
+            return jsonify({'error': 'Same scene as last label, feedback skipped'}), 409
+
+        agent.last_feature = state.latest_features.detach()
         num_cats = sum(x is not None for x in agent.category_list)
         top1_idx = state.latest_top1_idx
 
         if is_correct:
-            loss_val = agent.apply_reward(
-                state.latest_log_prob, state.latest_prob, num_cats, entropy=state.latest_entropy
+            loss_val, rewarded = agent.apply_feedback(
+                True, state.latest_log_prob, state.latest_prob, num_cats, entropy=state.latest_entropy
             )
             state.last_status = "CORRECT"
             state.total_correct += 1
-            agent.store_experience(state.latest_features, top1_idx, True)
+            agent.store_experience(state.latest_features, top1_idx)
             agent.prev_correct_category = float(top1_idx)
+            streak = agent.c % agent.reward_streak
+            if rewarded:
+                state.toast_message = f"Reward! {agent.c} correct in a row"
+            else:
+                state.toast_message = f"Streak {streak}/{agent.reward_streak} (no reward yet)"
+            state.toast_time = time.time()
         else:
-            loss_val = agent.apply_penalty(
-                state.latest_log_prob, state.latest_prob, num_cats, entropy=state.latest_entropy
+            loss_val, _ = agent.apply_feedback(
+                False, state.latest_log_prob, state.latest_prob, num_cats, entropy=state.latest_entropy
             )
             state.last_status = "WRONG"
             state.total_incorrect += 1
             if state.current_training_idx is not None:
-                agent.store_experience(state.latest_features, state.current_training_idx, False)
+                agent.store_experience(state.latest_features, state.current_training_idx)
+            state.toast_message = f"Penalty. Streak reset (need {agent.reward_streak} C in a row)"
+            state.toast_time = time.time()
 
-        state.last_online_loss = loss_val
+        if loss_val is not None:
+            state.last_online_loss = loss_val
 
         state.replay_counter += 1
         if state.replay_counter % agent.replay_every == 0 and len(agent.replay_buffer) >= 2:
@@ -281,8 +296,10 @@ def give_feedback():
 
     return jsonify({
         'success': True,
-        'loss': round(loss_val, 4),
-        'status': state.last_status
+        'loss': round(loss_val, 4) if loss_val is not None else None,
+        'status': state.last_status,
+        'streak': agent.c,
+        'rewarded': bool(is_correct and loss_val is not None),
     })
 
 
@@ -313,12 +330,14 @@ def save_model():
 def delete_category():
     data = request.get_json(silent=True) or {}
     name = (data.get('category_name') or '').strip()
+    if name == DEFAULT_NAME:
+        return jsonify({'error': f'"{DEFAULT_NAME}" cannot be deleted'}), 400
     with state.lock:
-        if name in agent.category_list:
+        if name in agent.category_list[DEFAULT_SLOT + 1:]:
             idx = agent.category_list.index(name)
             agent.category_list[idx] = None
             agent.active_mask[idx] = False
-            agent.replay_buffer.buffers[idx].clear()
+            agent.replay_buffer.remove_category(idx)
             if state.current_training_idx == idx:
                 state.current_training_category = None
                 state.current_training_idx = None
@@ -339,7 +358,7 @@ def index():
 
 if __name__ == '__main__':
     print(f"Device: {device}")
-    cats = [c for c in agent.category_list if c is not None]
+    cats = [c for c in agent.category_list[DEFAULT_SLOT + 1:] if c is not None]
     print(f"Categories: {cats if cats else 'None'}")
     print("Open http://localhost:5001 in your browser")
     print("Shortcuts: 1=Train  2=Eval  Space=Pause  C=Correct  X=Incorrect  S=Save")
